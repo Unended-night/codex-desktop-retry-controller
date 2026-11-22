@@ -29,6 +29,7 @@
 !/tests/fixtures/outlined-retry.json
 !/tests/fixtures/retry-scope.json
 !/tests/fixtures/returned-retry.json
+!/tests/fixtures/delegated-retry.json
 
 !/research/
 /research/*
