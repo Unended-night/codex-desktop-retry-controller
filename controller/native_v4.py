@@ -145,19 +145,11 @@ def classifier(ins, none_value=SENTINEL):
     return b''.join(bytes(i.bytes) for i in prefix)
 
 
-def safe_ranges(ins, ranges, data, off):
-    """Check boundaries, direct incoming edges and local relative jump tables."""
+def branch_edges(ins, data, off, *, dispatch_source=False):
     boundaries = {i.address for i in ins} | {ins[-1].address+ins[-1].size}
-    for a,z in ranges:
-        if a not in boundaries or z not in boundaries:
-            raise ValueError('outlined patch splits an instruction')
-    def check(source, target):
-        for a,z in ranges:
-            if not a <= source < z and a < target < z:
-                raise ValueError('branch into outlined patch interior')
     for n,i in enumerate(ins):
         if (i.mnemonic.startswith('j') or i.mnemonic=='call') and i.operands[0].type==2:
-            check(i.address,i.operands[0].imm)
+            yield i.address,i.operands[0].imm
         if i.mnemonic=='lea' and len(i.operands)==2 and i.operands[1].type==3:
             op=i.operands[1]
             if i.reg_name(op.mem.base)!='rip':
@@ -165,6 +157,11 @@ def safe_ranges(ins, ranges, data, off):
             following=ins[n+1:n+5]
             if not any(j.mnemonic=='movsxd' for j in following):
                 continue
+            source = i
+            if dispatch_source:
+                source = next((j for j in following if j.mnemonic == 'jmp'), None)
+                if source is None:
+                    continue
             table=i.address+i.size+op.mem.disp
             for index in range(256):
                 try:
@@ -173,7 +170,18 @@ def safe_ranges(ins, ranges, data, off):
                     break
                 if target not in boundaries:
                     break
-                check(i.address,target)
+                yield source.address,target
+
+
+def safe_ranges(ins, ranges, data, off):
+    """Check boundaries, direct incoming edges and local relative jump tables."""
+    boundaries = {i.address for i in ins} | {ins[-1].address+ins[-1].size}
+    for a,z in ranges:
+        if a not in boundaries or z not in boundaries:
+            raise ValueError('outlined patch splits an instruction')
+    for source,target in branch_edges(ins, data, off):
+        if any(not a <= source < z and a < target < z for a,z in ranges):
+            raise ValueError('branch into outlined patch interior')
 
 
 def duration_branch(ins, call_index):
@@ -786,12 +794,10 @@ def locate_outlined(data, function, off, va, refs, cs, *, has_reference=None, re
             try:
                 candidates.append(outer(ins,n,policy,data,off))
             except ValueError as exc:
-                before=ins[n-2]
-                if (isinstance(policy,dict) and policy.get('delegated') and before.mnemonic=='mov'
-                        and before.operands[0].type==3 and before.operands[1].type==1
-                        and before.reg_name(before.operands[1].reg)=='rdx'
-                        and before.reg_name(before.operands[0].mem.base) not in ('rbp','rsp')):
-                    rejected_sampling.append(str(exc))
+                if isinstance(policy,dict) and policy.get('delegated'):
+                    from .native_delegate import stores_next_attempt
+                    if any(stores_next_attempt(i) for i in ins[n-2:n]):
+                        rejected_sampling.append(str(exc))
                 raise
         except (ValueError,KeyError,IndexError,StopIteration):
             continue

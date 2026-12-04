@@ -234,6 +234,9 @@ def error_policy(s, p, *, address=None):
         c.emit('81fa');c.emit(struct.pack('<I',s['none_value']))
         c.relative('0f85','delay')
         c.emit(s['error_reload'])
+        if (slot := s.get('error_frame_check')) is not None:
+            c.emit('483b8d');c.emit(struct.pack('<i',slot))  # CMP RCX, [RBP+slot]
+            c.relative('0f85','return')
         # These native arms return None solely when a server deadline is
         # absent. Our configured delay supplies it; retain all other decisions.
         for tag in s['returned_classifier']['deadline_only_tags']:

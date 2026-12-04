@@ -48,6 +48,20 @@ def compile_returned(nanos):
 returned=compile_returned(0xffffffff)
 returned_retry=compile_returned(1234)
 
+def compile_frame_checked(nanos):
+    body=error_policy(dict(returned_classifier={'deadline_only_tags':[37]},none_value=0xffffffff,
+                          error_reload=bytes.fromhex('4889c9'),error_frame_check=0,
+                          invalid_request=dict(tag=99,tag_offset=0,pointer=16,length=24)),profile(3,'.125'))
+    # Save RBP, point it at a local containing the second argument, and keep
+    # RCX as the error originally passed to the native classifier.
+    setup=bytes.fromhex('554883ec30488d6c242048895500ba')+struct.pack('<I',nanos)
+    after=bytes.fromhex('0f94c10fb6c948c1e12089d04809c84883c4305dc3')
+    wrapper=setup+b'\xe8'+struct.pack('<i',len(after))+after
+    return c.CFUNCTYPE(c.c_ulonglong,c.c_void_p,c.c_void_p)(allocate(wrapper+body))
+
+frame_checked=compile_frame_checked(0xffffffff)
+frame_retry=compile_frame_checked(1234)
+
 def compile_returned_jump(nanos):
     # Short native CMP+Jcc sites jump to a leaf instead of adding a CALL with
     # no native home space. Exercise both direct native exits in a real child.
@@ -113,6 +127,10 @@ try:
     invalid[0]=37
     assert returned(c.addressof(invalid))==125000000  # Deadline-only native arm.
     assert jump_returned(c.addressof(invalid))==125000000
+    assert frame_checked(c.addressof(invalid),c.addressof(invalid))==125000000
+    assert frame_checked(c.addressof(invalid),1)==0x1ffffffff
+    assert frame_retry(c.addressof(invalid),1)==125000000
+    assert frame_checked(1,c.addressof(invalid))==0x1ffffffff  # Mismatch skips the object read.
 finally:
     for address in buffers:assert k.VirtualFree(address,0,0x8000)
 print('classifier guard-page checks passed')

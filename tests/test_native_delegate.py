@@ -12,6 +12,7 @@ import capstone
 from controller.native_return import delegated_classifier, direct_invalid_request_layout
 from controller.native_v4 import outer, locate_outlined
 from controller.native_compact import returned_compact_sites, locate_compaction
+from controller.native_delegate import shared_state_argument
 from controller.native_errors import error_policy
 
 
@@ -164,6 +165,45 @@ class DelegatedPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bounded gate|nonvolatile'):
             self.sampling(0)
 
+    def test_nonvolatile_error_argument_uses_the_reporters_frame_slot(self):
+        original = self.sampling(2)
+        name = 'sampling2'
+        call = self.fixture['sampling_calls'][2]
+        body = self.body(name)
+        index = next(n for n, i in enumerate(body) if i.address == call)
+        store, argument = body[index-2:index]
+        chunk = self.chunk(name)
+        start = store.address-chunk['address']
+        end = call-chunk['address']
+        replay = bytes.fromhex('4889f1')  # MOV RCX, RSI.
+        chunk['raw'][start:end] = bytes.fromhex('0f1f4000') + store.bytes + replay
+        site = self.sampling(2)
+        self.assertEqual(site['error_reload'], replay)
+        self.assertEqual(site['error_frame_check'], argument.disp)
+        self.assertEqual(site['reporter'], original['reporter'])
+        chunk['raw'][end-1] = 0xd1  # MOV RCX, RDX.
+        with self.assertRaisesRegex(ValueError, 'cannot be replayed'):
+            self.sampling(2)
+
+    def test_shared_state_argument_checks_both_incoming_paths(self):
+        raw = bytes.fromhex(
+            '48895530'    # Save the incoming state in [RBP+0x30].
+            '84c0'        # Choose between keeping and reloading RDX.
+            '7504'
+            '488b5530'
+            '4889d1'      # Use the same state as the error argument.
+            '48895160'
+            'e800010000')
+        base = 0x140001000
+        for image, expected in ((raw, None), (raw[:8]+bytes.fromhex('b2009090')+raw[12:], 'overwritten')):
+            body = list(self.cs.disasm(image, base))
+            args = (body, len(body)-1, 0x30, image, lambda address: address-base)
+            if expected:
+                with self.assertRaisesRegex(ValueError, expected):
+                    shared_state_argument(*args)
+            else:
+                self.assertEqual(shared_state_argument(*args), bytes.fromhex('488b8d30000000'))
+
     def test_live_nonvolatile_error_reload_is_replayed_and_checked(self):
         found = False
         for number in range(4):
@@ -229,6 +269,21 @@ class DelegatedPolicyTests(unittest.TestCase):
         raw[at:at+3] = bytes.fromhex('488b95')  # RDX would destroy the returned discriminant.
         with self.assertRaisesRegex(ValueError, 'duration option branch'):
             self.compact(2)
+
+    def test_compaction_state_copy_can_follow_the_error_address(self):
+        original = self.compact(0)
+        chunk = self.chunk('compact0')
+        call = self.fixture['compact_calls'][0]
+        body = self.body('compact0')
+        index = next(n for n, i in enumerate(body) if i.address == call)
+        alias, pointer = body[index-10:index-8]
+        start = alias.address-chunk['address']
+        end = pointer.address+pointer.size-chunk['address']
+        chunk['raw'][start:end] = pointer.bytes + alias.bytes
+        self.assertEqual(self.compact(0), original)
+        chunk['raw'][end-1] = 0xce  # MOV RSI, RCX instead of MOV RSI, RDX.
+        with self.assertRaisesRegex(ValueError, 'gate fallthrough'):
+            self.compact(0)
 
     def test_recognized_compaction_cannot_be_silently_omitted(self):
         # One damaged instance must reject the complete adaptation, even while

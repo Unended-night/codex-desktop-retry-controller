@@ -129,21 +129,25 @@ def returned_compact_sites(ins, call_index, data, off, classification):
     gate_state=ins[gate].operands[1].mem.base
     families=register_families()
     # Native memcpy constructs the exact error passed to the classifier.
-    copy_start=call_index-8
+    size_index=call_index-7
     if (ins[call_index-6].mnemonic=='mov' and reg(ins[call_index-6].operands[0],x.X86_REG_RDX)):
-        copy_start-=1
-        pointer,size,copy_arg,copy_source,copy_call=ins[copy_start:call_index-4]
+        size_index-=1
+        size,copy_arg,copy_source,copy_call=ins[size_index:call_index-4]
         if not (copy_source.operands[1].type==1 and copy_source.operands[1].size==8):
             raise ValueError('compaction copied error argument changed')
     else:
-        pointer,size,copy_arg,copy_call=ins[copy_start:call_index-4]
-    if not (pointer.mnemonic=='lea' and reg(pointer.operands[0],error_reg) and mem(pointer.operands[1],gate_state)
-            and size.mnemonic=='mov' and reg(size.operands[0],x.X86_REG_R8D) and size.operands[1].type==2
+        size,copy_arg,copy_call=ins[size_index:call_index-4]
+    if not (size.mnemonic=='mov' and reg(size.operands[0],x.X86_REG_R8D) and size.operands[1].type==2
             and copy_arg.mnemonic=='mov' and reg(copy_arg.operands[0],x.X86_REG_RCX) and reg(copy_arg.operands[1],error_reg)
             and copy_call.mnemonic=='call' and copy_call.operands[0].type==2):
         raise ValueError('compaction classifier error source changed')
     alias=False
-    for i in ins[branch+1:copy_start]:
+    pointer=None
+    for i in ins[branch+1:size_index]:
+        if (i.mnemonic=='lea' and reg(i.operands[0],error_reg)
+                and mem(i.operands[1],gate_state) and pointer is None):
+            pointer=i
+            continue
         if (i.mnemonic=='mov' and reg(i.operands[0],state) and reg(i.operands[1],gate_state)
                 and i.operands[0].size==i.operands[1].size==8 and gate_state!=state and not alias):
             alias=True
@@ -151,6 +155,8 @@ def returned_compact_sites(ins, call_index, data, off, classification):
         if (i.mnemonic!='mov' or not mem(i.operands[0],gate_state) or i.operands[0].size!=1
                 or any(i.operands[0].mem.disp<f+8 and f<i.operands[0].mem.disp+1 for f in (attempt,budget))):
             raise ValueError('compaction gate fallthrough changed')
+    if pointer is None:
+        raise ValueError('compaction classifier error source changed')
     if gate_state!=state and not alias:
         raise ValueError('compaction gate state alias is unproven')
     # The scheduler may restore a nonvolatile frame value between the call and
