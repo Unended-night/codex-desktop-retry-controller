@@ -38,8 +38,8 @@ def error_argument(ins, call_index, data, off):
     return None, bytes(argument.bytes)
 
 
-def shared_state_argument(ins, call_index, slot, data, off):
-    """Prove that RCX equals the saved state on every path into the call."""
+def prove_frame_argument(ins, index, register, slot, data, off):
+    """Prove that the register equals the saved frame value at a control-flow join."""
     from collections import defaultdict
     import capstone.x86_const as x
 
@@ -51,7 +51,7 @@ def shared_state_argument(ins, call_index, slot, data, off):
     families = register_families()
     volatile = {x.X86_REG_RAX, x.X86_REG_RCX, x.X86_REG_RDX,
                 x.X86_REG_R8, x.X86_REG_R9, x.X86_REG_R10, x.X86_REG_R11}
-    pending = [(call_index, x.X86_REG_RCX)]
+    pending = [(index, register)]
     visited = set()
     found_origin = False
     while pending:
@@ -96,7 +96,6 @@ def shared_state_argument(ins, call_index, slot, data, off):
             pending.append((previous,register_before))
     if not found_origin:
         raise ValueError('missing shared state origin')
-    return b'\x48\x8b\x8d'+struct.pack('<i',slot)
 
 
 def state_role(ins, at, register, slot):
@@ -169,6 +168,34 @@ def clear_byte(register, field):
     return code + struct.pack('<iB', field, 0)
 
 
+def report_duration(setup, state, seconds, nanos, families):
+    """Follow the two stack arguments back to the returned Duration fields."""
+    import capstone.x86_const as x
+    aliases = {alias: full for full, names in families.items() for alias in names}
+    for slot, field, width in ((0x28, seconds, 8), (0x30, nanos, 4)):
+        writers = [(n, i) for n, i in enumerate(setup) for op in i.operands
+                   if mem(op, x.X86_REG_RSP) and op.access & 2
+                   and op.mem.disp < slot+width and slot < op.mem.disp+op.size]
+        if len(writers) != 1:
+            return False
+        n, store = writers[0]
+        if not (store.mnemonic == 'mov' and mem(store.operands[0], x.X86_REG_RSP, slot)
+                and store.operands[0].size == width and store.operands[1].type == 1):
+            return False
+        register = store.operands[1].reg
+        if register not in aliases:
+            return False
+        load = next((i for i in reversed(setup[:n])
+                     if set(i.regs_access()[1]).intersection(families[aliases[register]])), None)
+        if not (load and load.mnemonic == 'mov' and reg(load.operands[0], register)
+                and mem(load.operands[1], state, field) and load.operands[1].size == width):
+            return False
+        if any(set(i.regs_access()[1]).intersection(families[state])
+               for i in setup[:setup.index(load)]):
+            return False
+    return True
+
+
 def sampling(ins, call_index, helper, data, off):
     import capstone.x86_const as x
     call = ins[call_index]
@@ -193,7 +220,9 @@ def sampling(ins, call_index, helper, data, off):
     state, slot = reload.operands[0].reg, reload.operands[1].mem.disp
     families = register_families()
     if state_is_error:
-        error_frame_slot, error_reload = slot, shared_state_argument(ins, call_index, slot, data, off)
+        prove_frame_argument(ins, call_index, x.X86_REG_RCX, slot, data, off)
+        error_frame_slot = slot
+        error_reload = b'\x48\x8b\x8d'+struct.pack('<i', slot)
     elif not state_role(ins, call_index, before.operands[0].mem.base, slot):
         raise ValueError('delegated sampling state source disagrees')
     cursor, stores = resume+1, []
@@ -245,49 +274,69 @@ def sampling(ins, call_index, helper, data, off):
         if len(budget_loads) != 1:
             continue
         budget = budget_loads[0].operands[1].mem.disp
-        for register, field in ((x.X86_REG_RDX,connection.operands[1].mem.disp),
-                                (x.X86_REG_R8,ssec.operands[0].mem.disp),
-                                (x.X86_REG_R10D,snano.operands[0].mem.disp)):
-            if not any(i.mnemonic == 'mov' and reg(i.operands[0],register)
-                       and mem(i.operands[1],bounded_state,field) for i in setup):
-                break
+        if not any(i.mnemonic == 'mov' and reg(i.operands[0], x.X86_REG_RDX)
+                   and mem(i.operands[1], bounded_state, connection.operands[1].mem.disp)
+                   for i in setup):
+            continue
+        if not report_duration(setup, bounded_state, ssec.operands[0].mem.disp,
+                               snano.operands[0].mem.disp, families):
+            continue
+        count_index = k-3
+        if not mem(compare.operands[1],bounded_state,budget):
+            pointer = ins[k-3]
+            if not (mem(compare.operands[1],x.X86_REG_RDX,0)
+                    and pointer.mnemonic == 'mov' and reg(pointer.operands[0],x.X86_REG_RDX)
+                    and mem(pointer.operands[1],x.X86_REG_RBP)):
+                continue
+            field_pointer(ins, pointer.operands[1].mem.disp, budget, slot)
+            count_index -= 1
+        count = ins[count_index]
+        if not (count.mnemonic == 'mov' and reg(count.operands[0],x.X86_REG_RCX)
+                and mem(count.operands[1],x.X86_REG_RAX,0)):
+            continue
+        report_error = next((i for i in reversed(setup)
+                             if set(i.regs_access()[1]).intersection(families[x.X86_REG_R8])), None)
+        report_reload = b''
+        if report_error is None:
+            # The compiler can pass the error before the gate. Replay the frame
+            # load because the redirect skips that part of the native path.
+            report_error, branch = ins[count_index-2:count_index]
+            if (not branch.mnemonic.startswith('j') or branch.mnemonic == 'jmp'
+                    or not (report_error.mnemonic == 'mov'
+                            and reg(report_error.operands[0], x.X86_REG_R8)
+                            and mem(report_error.operands[1], x.X86_REG_RBP)
+                            and report_error.operands[1].size == 8)
+                    or any(set(i.regs_access()[1]).intersection(families[x.X86_REG_R8])
+                           for i in ins[count_index:k+2])):
+                continue
+            reporter = tail[reporter_index]
+            safe_ranges(ins, [(count.address, reporter.address+reporter.size)], data, off)
+            report_reload = bytes(report_error.bytes)
         else:
-            report_error = setup[-1]
             if not (report_error.mnemonic == 'mov' and reg(report_error.operands[0],x.X86_REG_R8)
                     and report_error.operands[1].size == 8):
                 continue
-            if mem(report_error.operands[1], x.X86_REG_RBP):
-                report_slot = report_error.operands[1].mem.disp
-            elif state_is_error and reg(report_error.operands[1], bounded_state):
-                aliases = families[bounded_state]
-                if any(set(i.regs_access()[1]).intersection(aliases) for i in setup[:-1]):
-                    continue
-                report_slot = slot
-            else:
+        if mem(report_error.operands[1], x.X86_REG_RBP):
+            report_slot = report_error.operands[1].mem.disp
+        elif state_is_error and reg(report_error.operands[1], bounded_state):
+            aliases = families[bounded_state]
+            if any(set(i.regs_access()[1]).intersection(aliases) for i in setup[:setup.index(report_error)]):
                 continue
-            if error_frame_slot is not None and report_slot != error_frame_slot:
-                continue
-            count_index = k-3
-            if not mem(compare.operands[1],bounded_state,budget):
-                pointer = ins[k-3]
-                if not (mem(compare.operands[1],x.X86_REG_RDX,0)
-                        and pointer.mnemonic == 'mov' and reg(pointer.operands[0],x.X86_REG_RDX)
-                        and mem(pointer.operands[1],x.X86_REG_RBP)):
-                    continue
-                field_pointer(ins, pointer.operands[1].mem.disp, budget, slot)
-                count_index -= 1
-            count = ins[count_index]
-            if not (count.mnemonic == 'mov' and reg(count.operands[0],x.X86_REG_RCX)
-                    and mem(count.operands[1],x.X86_REG_RAX,0)):
-                continue
-            counter = next((i for i in reversed(ins[cursor:count_index]) if i.mnemonic == 'mov'
-                            and reg(i.operands[0],x.X86_REG_RAX) and mem(i.operands[1],bounded_state)), None)
-            state_load = next((i for i in reversed(ins[resume:count_index]) if i.mnemonic == 'mov'
-                               and reg(i.operands[0],bounded_state) and mem(i.operands[1],x.X86_REG_RBP,slot)),None)
-            if counter is None or state_load is None:
-                continue
-            candidates.append((count_index, bounded_state, budget, counter, state_load, tail[reporter_index], report_slot))
-    count_index, bounded_state, budget, counter, state_load, reporter, report_slot = only(candidates,'delegated bounded gate')
+            report_slot = slot
+        else:
+            continue
+        if error_frame_slot is not None and report_slot != error_frame_slot:
+            continue
+        if report_reload:
+            prove_frame_argument(ins, count_index, x.X86_REG_R8, report_slot, data, off)
+        counter = next((i for i in reversed(ins[cursor:count_index]) if i.mnemonic == 'mov'
+                        and reg(i.operands[0],x.X86_REG_RAX) and mem(i.operands[1],bounded_state)), None)
+        state_load = next((i for i in reversed(ins[resume:count_index]) if i.mnemonic == 'mov'
+                           and reg(i.operands[0],bounded_state) and mem(i.operands[1],x.X86_REG_RBP,slot)),None)
+        if counter is None or state_load is None:
+            continue
+        candidates.append((count_index, budget, counter, state_load, tail[reporter_index], report_slot, report_reload))
+    count_index, budget, counter, state_load, reporter, report_slot, report_reload = only(candidates,'delegated bounded gate')
     bounded = ins[count_index]
     if not 100 <= bounded.address-connection.address <= 2048:
         raise ValueError('delegated connection range changed')
@@ -357,7 +406,8 @@ def sampling(ins, call_index, helper, data, off):
             if not mem(i.operands[1],x.X86_REG_RBP,report_slot):
                 raise ValueError('unproven live nonvolatile connection value')
             error_prefix+=bytes(i.bytes)
-    prefix = error_prefix+clear_byte(state_name,kind)+clear_byte(state_name,fallback)+bytes(state_load.bytes)+bytes(counter.bytes)
+    prefix = (error_prefix+clear_byte(state_name,kind)+clear_byte(state_name,fallback)
+              +bytes(state_load.bytes)+bytes(counter.bytes)+report_reload)
     return dict(call=call.address, helper=call.operands[0].imm, reporter=reporter.operands[0].imm,
                 continuation=call.address+call.size, prefix=b'', none_value=none_value,
                 deadline=lsec.address, deadline_size=lnano.address+lnano.size-lsec.address,

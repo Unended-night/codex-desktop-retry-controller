@@ -9,10 +9,11 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'research/.deps'))
 import capstone
+import capstone.x86_const as x
 from controller.native_return import delegated_classifier, direct_invalid_request_layout
 from controller.native_v4 import outer, locate_outlined
 from controller.native_compact import returned_compact_sites, locate_compaction
-from controller.native_delegate import shared_state_argument
+from controller.native_delegate import prove_frame_argument
 from controller.native_errors import error_policy
 
 
@@ -197,12 +198,12 @@ class DelegatedPolicyTests(unittest.TestCase):
         base = 0x140001000
         for image, expected in ((raw, None), (raw[:8]+bytes.fromhex('b2009090')+raw[12:], 'overwritten')):
             body = list(self.cs.disasm(image, base))
-            args = (body, len(body)-1, 0x30, image, lambda address: address-base)
+            args = (body, len(body)-1, x.X86_REG_RCX, 0x30, image, lambda address: address-base)
             if expected:
                 with self.assertRaisesRegex(ValueError, expected):
-                    shared_state_argument(*args)
+                    prove_frame_argument(*args)
             else:
-                self.assertEqual(shared_state_argument(*args), bytes.fromhex('488b8d30000000'))
+                prove_frame_argument(*args)
 
     def test_live_nonvolatile_error_reload_is_replayed_and_checked(self):
         found = False
@@ -223,6 +224,48 @@ class DelegatedPolicyTests(unittest.TestCase):
             if found:
                 break
         self.assertTrue(found, 'fixture must cover the live nonvolatile error pointer')
+
+    def test_early_notification_error_and_rescheduled_duration(self):
+        name = 'sampling2'
+        original = self.sampling(2)
+        body = self.body(name)
+        chunk = self.chunk(name)
+        begin = next(n for n, i in enumerate(body) if i.address == original['bounded'])
+        end = next(n for n in range(begin, len(body)) if body[n].mnemonic == 'call')
+        reload = body[end-1]
+        seconds = next(i for i in body[begin:end]
+                       if i.mnemonic == 'mov' and i.op_str.startswith('r8, qword ptr [r10'))
+        spill = next(i for i in body[begin:end] if i.op_str == 'qword ptr [rsp + 0x28], r8')
+
+        def replace(instruction, data):
+            offset = instruction.address-chunk['address']
+            chunk['raw'][offset:offset+instruction.size] = data
+
+        # Install the same error load on the fallthrough and both incoming
+        # branch paths in this fixture. Keep all branch offsets fixed.
+        early = [body[begin-2]]
+        for n, i in enumerate(body[:begin-1]):
+            if i.mnemonic.startswith('j') and i.operands[0].type == 2 and i.operands[0].imm == original['bounded']:
+                early.append(next(j for j in reversed(body[n-2:n]) if j.mnemonic == 'cmp'))
+        self.assertEqual(len(early), 3)
+        for i in early:
+            replace(i, b'\x90'*(i.size-reload.size)+bytes(reload.bytes))
+        replace(reload, bytes.fromhex('0f1f8000000000'))
+        replace(seconds, bytes.fromhex('4d8b9a')+bytes(seconds.bytes[3:]))  # Load seconds into R11.
+        replace(spill, bytes.fromhex('4c895c2428'))  # Pass R11 in the same stack argument.
+        site = self.sampling(2)
+        self.assertEqual(site['reporter'], original['reporter'])
+        self.assertEqual(site['bounded_reload'], original['bounded_reload']+bytes(reload.bytes))
+
+        replace(spill, bytes.fromhex('4c89542428'))  # The other field cannot supply seconds.
+        with self.assertRaisesRegex(ValueError, 'bounded gate'):
+            self.sampling(2)
+        replace(spill, bytes.fromhex('4c895c2428'))
+
+        # A branch using a different saved error fails the join proof.
+        replace(early[-1], b'\x90'+bytes(reload.bytes[:3])+struct.pack('<i', reload.disp+8))
+        with self.assertRaisesRegex(ValueError, 'different source'):
+            self.sampling(2)
 
     def test_direct_debug_vtable_and_name_length_are_proven(self):
         self.chunk('string-vtable')['raw'][8] = 16
