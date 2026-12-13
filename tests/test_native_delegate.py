@@ -11,9 +11,9 @@ sys.path.insert(0, str(ROOT/'research/.deps'))
 import capstone
 import capstone.x86_const as x
 from controller.native_return import delegated_classifier, direct_invalid_request_layout
-from controller.native_v4 import outer, locate_outlined
+from controller.native_v4 import outer, locate_outlined, register_families
 from controller.native_compact import returned_compact_sites, locate_compaction
-from controller.native_delegate import prove_frame_argument
+from controller.native_delegate import prove_frame_argument, report_arguments
 from controller.native_errors import error_policy
 
 
@@ -347,3 +347,64 @@ class DelegatedPolicyTests(unittest.TestCase):
         data, off, va, function = self.environment()
         with self.assertRaisesRegex(ValueError, 'unproven delegated sampling instance'):
             locate_outlined(data, function, off, va, lambda *args: [], self.cs)
+
+
+class ReportArgumentsTests(unittest.TestCase):
+    def setUp(self):
+        self.cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        self.cs.detail = True
+        self.raw = bytes.fromhex(
+            '410fb68ba0020000 410fb693a1020000 498b8358020000 '
+            '4d8b9368020000 4c8b00 4983c010 498b8398020000 '
+            '458b9b70020000 44895c2438 4c89542430 4889442428 '
+            '4c894c2420 4c8b8d105a0000')
+
+    def inspect(self, raw=None, delta=0, fields=0):
+        body = list(self.cs.disasm(self.raw if raw is None else raw, 0x1000+delta))
+        return report_arguments(body, x.X86_REG_R11, 0x268+fields, 0x270+fields,
+                                0x258+fields, register_families())
+
+    def test_extra_flag_moves_error_and_counter_without_fixed_report_abi(self):
+        for delta in (0, 0x12340000):
+            result = self.inspect(delta=delta)
+            self.assertEqual(result['budget'], 0x298)
+            self.assertEqual(result['error_register'], x.X86_REG_R9)
+            self.assertEqual(result['error'].disp, 0x5a10)
+
+    def test_fields_and_scratch_registers_can_move(self):
+        raw = bytearray(self.raw)
+        for item in self.cs.disasm(self.raw, 0x1000):
+            if any(operand.type == 3 and operand.mem.base == x.X86_REG_R11 for operand in item.operands):
+                struct.pack_into('<i', raw, item.address-0x1000+item.disp_offset, item.disp+0x100)
+        result = self.inspect(raw, fields=0x100)
+        self.assertEqual(result['budget'], 0x398)
+        changed = self.raw.replace(bytes.fromhex('4d8b93'), bytes.fromhex('4d8b83'))
+        changed = changed.replace(bytes.fromhex('4c89542430'), bytes.fromhex('4c89442430'))
+        self.assertIsNone(self.inspect(changed))
+        changed = self.raw.replace(bytes.fromhex('4d8b93'), bytes.fromhex('498b9b'))
+        changed = changed.replace(bytes.fromhex('4c89542430'), bytes.fromhex('48895c2430'))
+        self.assertEqual(self.inspect(changed)['budget'], 0x298)
+
+    def test_argument_corruption_cannot_be_accepted_as_a_new_abi(self):
+        mutations = (
+            ('4889442428', '4889442420'),
+            ('4c894c2420', '4c89542420'),
+            ('4c89542430', '4c895c2430'),
+            ('44895c2438', '44895c243c'),
+            ('4983c010', '4983c018'),
+            ('4c8b00', '4c8b4008'),
+            ('458b9b70020000', '458b9b74020000'),
+            ('410fb693a1020000', '418b93a1020000'),
+            ('4c89542430', '4489542430'),
+        )
+        for old, new in mutations:
+            with self.subTest(mutation=old):
+                self.assertIsNone(self.inspect(self.raw.replace(bytes.fromhex(old), bytes.fromhex(new))))
+
+    def test_partial_copies_and_frame_base_changes_destroy_provenance(self):
+        for prefix in ('89ed', '4883c408', '4531db'):
+            with self.subTest(prefix=prefix):
+                self.assertIsNone(self.inspect(bytes.fromhex(prefix)+self.raw))
+        for copy in ('4589d2', '4589c9'):
+            raw = self.raw.replace(bytes.fromhex('44895c2438'), bytes.fromhex(copy+'44895c2438'))
+            self.assertIsNone(self.inspect(raw))

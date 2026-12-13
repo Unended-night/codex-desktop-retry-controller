@@ -19,8 +19,31 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 def retry_delays(stderr):
     """Native Duration logs reveal the selected wait, separate from scheduling."""
     factors = {'s': Decimal(1000), 'ms': Decimal(1), 'µs': Decimal('.001'), 'ns': Decimal('.000001')}
-    return [int(Decimal(value)*factors[unit]) for value,unit in
-            re.findall(r'retrying sampling request \(\d+/\d+ in ([0-9.]+)(ms|µs|ns|s)\)', stderr)]
+    patterns = (
+        r'retrying sampling request \(\d+/\d+ in ([0-9.]+)(ms|µs|ns|s)\)',
+        r'retrying response stream\b[^\r\n]*?\bdelay=([0-9.]+)(ms|µs|ns|s)\b',
+    )
+    delays = []
+    for line in stderr.splitlines():
+        if line.lstrip().startswith('{'):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            fields = record.get('fields', {})
+            if isinstance(fields, dict) and fields.get('message') == 'retrying response stream':
+                match = re.fullmatch(r'([0-9.]+)(ms|µs|ns|s)', str(fields.get('delay', '')))
+                if match:
+                    value, unit = match.groups()
+                    delays.append(int(Decimal(value)*factors[unit]))
+                continue
+        for pattern in patterns:
+            match = re.search(pattern, line)
+            if match:
+                value, unit = match.groups()
+                delays.append(int(Decimal(value)*factors[unit]))
+                break
+    return delays
 
 
 def probe(exe, retries, *, stream_retries=0, mode="http", debug_patches=None, retry_after=None, stop_after=7, error_status=500, succeed=False, timeout=45, error_code=None, interface="exec", error_message="local retry probe", error_type="server_error", compact=False):

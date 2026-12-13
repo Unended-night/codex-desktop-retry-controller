@@ -1,5 +1,6 @@
 """Retry evidence must not depend on the shell or GUI logging environment."""
 import os
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -15,6 +16,29 @@ from research import verify_desktop_runtime as desktop_probe
 
 
 class ProbeEnvironmentTests(unittest.TestCase):
+    def test_retry_wait_evidence_supports_legacy_and_structured_logs_in_order(self):
+        stderr = '\n'.join((
+            'WARN retrying sampling request (1/3 in 1.07s)',
+            'WARN codex_core::responses_retry: retrying response stream request=Sampling retries=2 max_retries=3 delay=196ms error_kind="internal_server_error"',
+            'WARN retrying response stream delay=1.5s request=LocalCompaction(Manual) retries=3 max_retries=3',
+            'WARN unrelated request delay=900s',
+            'WARN retrying response stream request=Sampling retries=3 max_retries=3',
+            'WARN retrying response stream delay=2000µs retries=1 max_retries=3',
+            'WARN retrying response stream delay=1000000ns retries=2 max_retries=3',
+        ))
+        self.assertEqual(probe_retries.retry_delays(stderr), [1070, 196, 1500, 2, 1])
+
+    def test_retry_wait_evidence_supports_app_server_json_logs(self):
+        stderr = '\n'.join(json.dumps(record) for record in (
+            {'fields': {'message': 'retrying response stream', 'delay': '1.07s', 'request': 'Sampling'}},
+            {'fields': {'message': 'retrying response stream', 'delay': '930ms', 'request': 'Sampling'}},
+            {'fields': {'message': 'retrying sampling request (1/3 in 196ms)'}},
+            {'fields': {'message': 'unrelated request', 'delay': '900s'}},
+            {'fields': {'message': 'retrying response stream'}},
+            {'fields': {'message': 'retrying response stream', 'delay': 'invalid'}},
+        )) + '\n{invalid json'
+        self.assertEqual(probe_retries.retry_delays(stderr), [1070, 930, 196])
+
     def test_sandbox_comparison_never_inherits_desktop_package_identity(self):
         markers=dict(CODEX_WINDOWS_REGISTERED_CORE='1',CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY='fixture-package')
         calls=[]

@@ -8,7 +8,8 @@ import tempfile
 import time
 from .core import Manager, ROOT, SUPPORTED_SHA256, profile, sha, unb64, exclusive_binary, ControllerError, build_plan, patched_bytes
 
-REQUIRED_CASES = ('zero-budget','http-fixed','http-429','quota-terminal','http-529',
+REQUIRED_CASES = ('zero-budget','http-fixed','http-429','http-429-zero','http-429-success',
+                  'http-429-code','http-429-retry-after','stream-rate-limit-no-delay','quota-terminal','http-529',
                   'http-retry-after','stream-interrupted','stream-server-delay',
                   'connection-failure','success-after-failures','app-server-success',
                   'app-server-budget','whole-seconds','thousand-retries',
@@ -89,7 +90,7 @@ def _case(probe, path, name, settings, expected, success, options, logger):
         assert max(intervals)-min(intervals)>.02, f'{name}: no observed variation'
     elif spread:
         delays = result['selected_delays_ms']
-        assert len(delays) == expected-1 and all(base-spread <= v <= base+spread for v in delays), f'{name}: chosen wait outside range'
+        assert len(delays) == expected-1 and all(base-spread <= v <= base+spread for v in delays), f'{name}: chosen wait outside range: selected={delays}, expected={expected-1} waits in {base-spread}..{base+spread}ms'
         assert len(set(delays)) > 1, f'{name}: no observed variation'
         assert all(max(0,wait/1000-.04) <= actual <= wait/1000+.5
                    for wait,actual in zip(delays,intervals)), f'{name}: interval mismatch: selected={delays}, actual={intervals}'
@@ -202,6 +203,12 @@ def run_suite(data, owner):
             case('zero-budget',0,'0.5',1)
             case('http-fixed',3,'0.5',4)
             case('http-429',3,'0.125',4,error_status=429)
+            case('http-429-zero',0,'0.5',1,error_status=429)
+            case('http-429-success',3,'0.125',3,success=True,stop_after=2,error_status=429,interface='app-server')
+            case('http-429-code',3,'0.125',4,error_status=429,error_code='rate_limit_exceeded')
+            case('http-429-retry-after',3,'0.125',4,error_status=429,retry_after=4)
+            case('stream-rate-limit-no-delay',3,'0.125',4,mode='stream-error',
+                 error_code='rate_limit_exceeded',error_message='Too Many Requests',interface='app-server')
             case('quota-terminal',3,'0.125',1,error_status=429,error_code='insufficient_quota')
             case('http-529',2,'0.125',3,error_status=529)
             case('http-retry-after',2,'0.125',3,retry_after=4)

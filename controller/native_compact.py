@@ -250,6 +250,42 @@ def compaction_purpose(ins,data,off):
     return False
 
 
+def shared_compaction_sites(data, sampling, function, off, va, reference_candidates):
+    """Prove local compaction calls an already checked shared retry loop."""
+    entries = {function(off(site['call']))[0][0] for site in sampling}
+    pending = [(entry, ()) for entry in sorted(entries)]
+    visited, results = set(), {}
+    while pending:
+        target, path = pending.pop()
+        if target in visited:
+            continue
+        visited.add(target)
+        if len(visited) > 64:
+            raise ValueError('shared compaction caller graph exceeds supported size')
+        for offset, size in reference_candidates(target):
+            if size != 5 or data[offset:offset+1] != b'\xe8' or offset+size > len(data):
+                continue
+            address = va(offset)
+            if address+size+struct.unpack_from('<i', data, offset+1)[0] != target:
+                continue
+            try:
+                bounds, body = function(offset)
+                call = next(item for item in body if item.address == address)
+            except (ValueError, KeyError, IndexError, StopIteration):
+                continue
+            if call.mnemonic != 'call' or call.operands[0].type != 2 or call.operands[0].imm != target:
+                continue
+            caller = bounds[0]
+            if caller in entries or caller in path or caller == target:
+                continue
+            if compaction_purpose(body, data, off):
+                results[address] = dict(call=address, shared_sampling=(path[0] if path else target),
+                                        caller=caller, wrappers=list(path[1:]) + ([target] if path else []))
+            elif len(path) < 2 and bounds[1]-bounds[0] <= 4096:
+                pending.append((caller, path+(target,)))
+    return [results[key] for key in sorted(results)]
+
+
 def locate_compaction(data,s,function,off,va,reference_candidates=None):
     call=s['call']
     helper=call+5+struct.unpack_from('<i',data,off(call)+1)[0]
@@ -289,6 +325,10 @@ def locate_compaction(data,s,function,off,va,reference_candidates=None):
         if not purpose:
             raise ValueError('unproven compaction request purpose')
         results[sites['call']]=sites
+    if not results and reference_candidates is not None and 'returned_classifier' in s:
+        shared = shared_compaction_sites(data, s.get('sampling_sites', [s]), function, off, va, reference_candidates)
+        if shared:
+            return shared
     if not results:
         raise ValueError('no local compaction loop')
     return [results[key] for key in sorted(results)]

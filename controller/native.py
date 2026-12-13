@@ -307,6 +307,8 @@ def replacements(data,p,error):
             patches=[patch for patch in patches if patch[3]!='model_outer_policy']
             patches += [(s['offsets']['call'],5,jmp(s['call'],entry,b'\xe8'),'model_outer_policy')]
         for n,site in enumerate(s['compact']):
+            if 'shared_sampling' in site:
+                continue
             if 'returned_classifier' in site:
                 policy_entry=entry+len(code)
                 code+=error_policy(dict(site,invalid_request=s['invalid_request']),p,address=policy_entry)
