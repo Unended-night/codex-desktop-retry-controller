@@ -69,6 +69,9 @@ def _stage(data, path, settings=None):
 def _case(probe, path, name, settings, expected, success, options, logger):
     started = time.perf_counter()
     result = probe(str(path), 4, stream_retries=5, succeed=success, **options)
+    # Keep bounded, loopback-only evidence even when a future output format
+    # fails an assertion; a missing wait must never silently pass validation.
+    logger.info('Native case evidence: %s %s', name, result)
     assert not result['timed_out'], f'{name}: timed out'
     assert result['requests'] == expected, f"{name}: {result['requests']} requests, expected {expected}"
     # Background/post-turn compaction failure does not invalidate the already

@@ -10,6 +10,7 @@
 !/desktop_validation.py
 !/desktop_storage.py
 !/desktop_processes.py
+!/desktop_startup.py
 !/desktop_shell.py
 !/windows_shell.py
 !/repair_shortcut_icons.ps1

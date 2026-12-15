@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 from controller.core import ControllerError
 
@@ -100,6 +101,57 @@ def launch_environment(base, selected):
     return env
 
 
+def registered_entry(desktop):
+    """Resolve the registered desktop entry from the selected package manifest."""
+    package = Path(desktop).parent.parent
+    manifest = ET.parse(package/'AppxManifest.xml').getroot()
+    namespace = {'m': 'http://schemas.microsoft.com/appx/manifest/foundation/windows10'}
+    identity = manifest.find('m:Identity', namespace)
+    match = re.fullmatch(r'(OpenAI\.Codex)_\d+\.\d+\.\d+\.\d+_x64__([a-z0-9]+)', package.name)
+    if match is None or identity is None or identity.get('Name') != match[1]:
+        raise ControllerError('无法确认官方 Codex 的注册包身份。')
+    entries = [app for app in manifest.findall('m:Applications/m:Application', namespace)
+               if (package/app.get('Executable', '').replace('\\', '/')).resolve() == Path(desktop).resolve()
+               and app.get('Id')]
+    if len(entries) != 1:
+        raise ControllerError('无法唯一确认官方 Codex 的注册启动入口。')
+    return f'{match[1]}_{match[2]}!{entries[0].get("Id")}', entries[0]
+
+
+def official_app_id(desktop):
+    return registered_entry(desktop)[0]
+
+
+def execution_alias(desktop):
+    """Use the package-scoped alias, independent of PATH and alias-name conflicts."""
+    app_id, entry = registered_entry(desktop)
+    aliases = [node.get('Alias') for extension in entry.findall('.//{*}Extension')
+               if extension.get('Category') == 'windows.appExecutionAlias'
+               and (not extension.get('Executable') or
+                    (Path(desktop).parent.parent/extension.get('Executable').replace('\\', '/')).resolve()
+                    == Path(desktop).resolve())
+               for node in extension.findall('.//{*}ExecutionAlias')]
+    if (len(aliases) != 1 or not aliases[0] or Path(aliases[0]).name != aliases[0]
+            or not aliases[0].lower().endswith('.exe')):
+        raise ControllerError('无法唯一确认 Codex 的注册执行别名；本次使用官方入口。')
+    alias = Path(os.environ['LOCALAPPDATA'])/'Microsoft/WindowsApps'/app_id.split('!')[0]/aliases[0]
+    if alias.lstat().st_reparse_tag != 0x8000001b:  # IO_REPARSE_TAG_APPEXECLINK
+        raise ControllerError('Codex 的注册执行别名不可用；本次使用官方入口。')
+    return alias
+
+
+def launch_custom(selected, *, env=None, arguments=(), **options):
+    return subprocess.Popen([str(execution_alias(selected['desktop'])), *arguments],
+                            cwd=str(Path(selected['desktop']).parent),
+                            env=launch_environment(os.environ if env is None else env, selected), **options)
+
+
+def activate_official(desktop):
+    from windows_shell import WindowsShell
+    with WindowsShell() as shell:
+        return shell.activate_application(official_app_id(desktop))
+
+
 def process_snapshot():
     script="""[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new();
 @(Get-CimInstance Win32_Process -Filter \"Name = 'ChatGPT.exe' OR Name = 'codex.exe'\" |
@@ -162,7 +214,7 @@ def message(title, text):
 
 
 def automatic_update(manager):
-    """Show launch progress while the hidden console worker owns validation."""
+    """Keep the update dialog responsive while a worker validates a new copy."""
     import queue
     import threading
     import tkinter as tk
@@ -177,14 +229,14 @@ def automatic_update(manager):
     window.protocol('WM_DELETE_WINDOW',window.iconify)
     output=queue.Queue()
     result=[]
-    def work():
+    def worker():
         try: output.put((manager._worker('auto'),None))
         except Exception as exc: output.put((None,exc))
     def poll():
         try: result.append(output.get_nowait())
         except queue.Empty: window.after(100,poll)
         else: window.quit()
-    threading.Thread(target=work,daemon=False).start()
+    threading.Thread(target=worker,daemon=False).start()
     window.after(100,poll)
     try: window.mainloop()
     finally:
@@ -223,10 +275,12 @@ def _main(argv=None, automatic=None, *, notifications=None):
     parser.add_argument('--check',action='store_true',help='只检查选择和更新保护，不启动桌面')
     parser.add_argument('--official',action='store_true',help='使用当前官方引擎启动')
     args=parser.parse_args(argv)
-    selected=get_selection()
     if args.official:
         resources=installed_resources()
-        selected.update(mode='official',engine=str(resources/'codex.exe'),reason='使用官方默认入口。')
+        selected=dict(mode='official',engine=str(resources/'codex.exe'),
+                      desktop=str(resources.parent/'ChatGPT.exe'),reason='使用官方注册入口。')
+    else:
+        selected=get_selection()
     processes=process_snapshot()
     existing=running_desktops(processes)
     status=dict(**selected,already_running=bool(existing),running_desktop_pids=[p['ProcessId'] for p in existing])
@@ -239,13 +293,20 @@ def _main(argv=None, automatic=None, *, notifications=None):
     if selected['mode']=='official' and not args.official:
         detail=(automatic or {}).get('reason') or selected['reason']
         notify('使用官方引擎',detail+'\n本次使用官方桌面，自定义重试暂未启用；已保存参数保留。')
-    if not args.official:
+    custom = selected['mode']=='custom-trial'
+    if custom:
         taskbar('prepare')
-    env=launch_environment(os.environ,selected)
-    process=subprocess.Popen([selected['desktop']],cwd=str(Path(selected['desktop']).parent),env=env)
-    save_status('desktop-last-launch.json',dict(**status,launcher_child_pid=process.pid,forced_official=args.official))
-    if not args.official:
-        taskbar('start_watch', pid=process.pid, desktop=selected['desktop'])
+        process=launch_custom(selected)
+        launched_pid=process.pid
+    else:
+        # Running ChatGPT.exe directly loses MSIX identity and can leave a live,
+        # half-initialized single instance that later official clicks reactivate.
+        # Activation uses the Windows broker and never inherits our CLI override.
+        launched_pid=activate_official(selected['desktop'])
+    save_status('desktop-last-launch.json',dict(**status,launcher_child_pid=launched_pid,
+                forced_official=args.official,launch_method='registered-alias' if custom else 'registered-app'))
+    if custom:
+        taskbar('start_watch', pid=launched_pid, desktop=selected['desktop'])
     # Read-only startup observation; no restart, automatic repair or setup.
     before={p['ProcessId'] for p in processes}
     deadline=time.monotonic()+25
@@ -266,8 +327,10 @@ def _main(argv=None, automatic=None, *, notifications=None):
     save_status('desktop-launch-observation.json',dict(**selected,selected_engine_seen=selected_seen,
                 processes=observed,observation_error=observation_error,
                 scope='Executable selection only; not a sandbox or account-feature test.'))
-    if selected['mode']=='custom-trial' and not selected_seen:
-        notify('试用入口需要检查','未确认桌面选中了自定义引擎。\n请查看 Codex/logs/desktop-launch-observation.json；不要把本次启动当作已生效。')
+    if not selected_seen:
+        notify('试用入口需要检查' if custom else '官方启动需要检查',
+               ('未确认桌面选中了自定义引擎。' if custom else '已调用官方注册入口，但尚未确认聊天引擎启动。')+
+               '\n请查看 Codex/logs/desktop-launch-observation.json。\n若窗口持续卡住，请先正常退出该窗口，再使用官方入口；重复点击可能只激活同一窗口。')
     return 0
 
 

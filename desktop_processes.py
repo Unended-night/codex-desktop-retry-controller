@@ -1,7 +1,7 @@
 """Owned controller jobs and recovery, with live process identity checks.
 
-Desktop applications are never job members. A verification worker and all of
-its probes share a Windows Job Object; closing that job also reaps its children.
+User desktop applications are never job members. Verification workers own
+kill-on-close jobs; isolated desktop probes also use a dedicated nested job.
 The lock file is persistent. Recovery releases locks by stopping their owners,
 never by deleting/replacing a file that another process may still have open.
 """

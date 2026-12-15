@@ -278,8 +278,8 @@ def start_watch(pid, desktop, root=ROOT):
 def recorded_desktop(api, root=ROOT):
     """Recognize our prior child without attaching to unrelated official instances."""
     record = json.loads((root / 'logs/desktop-last-launch.json').read_text(encoding='utf-8'))
-    if record.get('forced_official'):
-        raise ValueError('本次为显式官方启动，保留其原应用标识。')
+    if record.get('forced_official') or record.get('mode') == 'official':
+        raise ValueError('本次为官方启动，保留其原应用标识。')
     pid = record['launcher_child_pid']
     launched = datetime.fromisoformat(record['time']).timestamp()
     with Process(api, pid) as process:

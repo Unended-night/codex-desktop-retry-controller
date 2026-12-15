@@ -42,7 +42,7 @@ def configuration_notes(path):
 
 
 def rules_id():
-    paths = ['desktop_runtime.py', 'desktop_trial.py', 'desktop_validation.py', 'desktop_storage.py', 'desktop_processes.py',
+    paths = ['desktop_runtime.py', 'desktop_trial.py', 'desktop_validation.py', 'desktop_storage.py', 'desktop_processes.py', 'windows_shell.py', 'desktop_startup.py',
              'research/verify_desktop_runtime.py', 'tests/verify_reported_rate_limit.py']
     return sha(b''.join(name.encode() + b'\0' + (ROOT / name).read_bytes() for name in paths))
 
@@ -130,6 +130,7 @@ def scope_results_valid(rows,p):
 
 
 def receipt_valid(report, manifest):
+    from desktop_startup import valid as startup_valid
     try:
         version = manifest.get('format')
         if version == 2:
@@ -144,6 +145,7 @@ def receipt_valid(report, manifest):
                 and report['official_files'] == manifest['official_files']
                 and report['recipe_sha256'] == manifest['recipe_sha256']
                 and report['desktop_rules_sha256'] == manifest['desktop_rules_sha256']
+                and startup_valid(report.get('startup'), manifest['runtime_files']['codex.exe'])
                 and check_retry(report['retry'], manifest['profile'])
                 and (not manifest.get('supports_retry_scope') or
                      scope_results_valid(report.get('retry_scope',[]),manifest['profile']))
@@ -193,9 +195,12 @@ def run(resources, target, manifest):
                 sandbox_matrix(target / 'codex.exe', work, 'copy')]
     if not sandbox_valid(matrices):
         raise ControllerError('原版与副本的 unelevated 沙盒对照未通过；详见本次验证日志。')
+    from desktop_startup import check
+    startup = check(dict(mode='custom-trial', desktop=str(resources.parent/'ChatGPT.exe'),
+                         engine=str(target/'codex.exe')), work/'desktop-startup')
     return dict(format=3, config_policy='user-managed', trial_eligible=True, profile=p,
                 engine_sha256=manifest['runtime_files']['codex.exe'],
                 official_files=manifest['official_files'],
                 recipe_sha256=manifest['recipe_sha256'], desktop_rules_sha256=manifest['desktop_rules_sha256'],
-                retry=retry, retry_scope=scope, comparisons=matrices,
-                scope='Isolated app-server SSE and standalone-override unelevated command/exec. No registered-package, elevated/service or firewall equivalence claim.')
+                retry=retry, retry_scope=scope, comparisons=matrices, startup=startup,
+                scope='Isolated app-server SSE, standalone-override unelevated command/exec, and registered-alias desktop connection in disposable homes. No elevated/service or account-feature equivalence claim.')

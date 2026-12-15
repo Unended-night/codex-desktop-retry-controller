@@ -41,7 +41,12 @@ def receipt(resources, target, manifest):
                 engine_sha256=manifest['runtime_files']['codex.exe'],
                 official_files=manifest['official_files'], recipe_sha256=manifest['recipe_sha256'],
                 desktop_rules_sha256=manifest['desktop_rules_sha256'],
-                retry=retry_result(manifest['profile']), comparisons=matrices(), scope='fixture')
+                retry=retry_result(manifest['profile']), comparisons=matrices(), scope='fixture',
+                startup=startup_result(manifest['runtime_files']['codex.exe']))
+
+
+def startup_result(engine):
+    return dict(connected=True, package_identity=True, job_owned=True, cleaned=True, engine_sha256=engine)
 
 
 class RetryScopeReceiptTests(unittest.TestCase):
@@ -100,6 +105,7 @@ class RetryScopeReceiptTests(unittest.TestCase):
                           official_files={},recipe_sha256='fixture',desktop_rules_sha256='fixture')
             with patch('research.verify_desktop_runtime.replay',return_value=retry_result(p)), \
                  patch('research.verify_desktop_runtime.sandbox_matrix',return_value=matrices()[0]), \
+                 patch('desktop_startup.check',return_value=startup_result('fixture')), \
                  patch('probe_retries.probe',side_effect=probe):
                 report=validation.run(root,target,manifest)
             self.assertEqual(peak,4)
@@ -184,6 +190,18 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ControllerError):
             self.publish()
         self.assertEqual(self.pointer.read_bytes(), self.before)
+
+    def test_missing_or_failed_desktop_connection_refuses_publication(self):
+        for bad in (None, {}, dict(startup_result('wrong-engine')),
+                    dict(startup_result('unused'), connected=False)):
+            def incomplete(resources, target, manifest):
+                report = receipt(resources, target, manifest)
+                report['startup'] = bad
+                return report
+            self.validator.side_effect = incomplete
+            with self.assertRaises(ControllerError):
+                self.publish()
+            self.assertEqual(self.pointer.read_bytes(), self.before)
 
     def test_changes_during_validation_refuse_commit(self):
         targets = [self.resources / 'codex.exe', self.resources / 'app.asar',

@@ -232,11 +232,20 @@ class WindowsShell:
     def __exit__(self, *_):
         self.close()
 
-    def create(self, clsid, iid):
+    def create(self, clsid, iid, *, context=1):
         value = C.c_void_p()
-        checked(self.ole.CoCreateInstance(C.byref(GUID.parse(clsid)), None, 1,
+        checked(self.ole.CoCreateInstance(C.byref(GUID.parse(clsid)), None, context,
                                          C.byref(GUID.parse(iid)), C.byref(value)))
         return ComObject(value)
+
+    def activate_application(self, app_id):
+        """Let Windows activate the registered app with its package identity."""
+        with self.create('45ba127d-10a8-46ea-8ab7-56ea9078943c',
+                         '2e941141-7f97-4756-ba1d-9decde894a3d', context=4) as manager:
+            pid = W.DWORD()
+            manager.call(3, (W.LPCWSTR, W.LPCWSTR, W.DWORD, C.POINTER(W.DWORD)),
+                         app_id, None, 2, C.byref(pid))  # AO_NOERRORUI; errors go to the caller.
+            return pid.value
 
     def known_folder(self, guid):
         value = C.c_void_p()

@@ -3,10 +3,13 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from desktop_trial import digest, launch_environment, running_desktops, selection
+import desktop_trial as launcher
 
 
 class LauncherTest(unittest.TestCase):
@@ -73,6 +76,122 @@ class LauncherTest(unittest.TestCase):
         processes=[{'ProcessId':7,'ExecutablePath':r'C:\Program Files\WindowsApps\OpenAI.Codex_1\app\ChatGPT.exe'},
                    {'ProcessId':8,'ExecutablePath':r'C:\Other\ChatGPT.exe'}]
         self.assertEqual([p['ProcessId'] for p in running_desktops(processes)],[7])
+
+    def test_registered_entry_follows_manifest_instead_of_version_or_app_id(self):
+        package = self.resources/'OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0'
+        package.mkdir()
+        manifest = package/'AppxManifest.xml'
+        manifest.write_text('''<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+          <Identity Name="OpenAI.Codex" />
+          <Applications>
+            <Application Id="DesktopNext" Executable="app/ChatGPT.exe" />
+            <Application Id="Helper" Executable="app/resources/helper.exe" />
+          </Applications>
+        </Package>''', encoding='utf-8')
+        desktop = package/'app/ChatGPT.exe'
+        self.assertEqual(launcher.official_app_id(desktop), 'OpenAI.Codex_2p2nqsd0c76g0!DesktopNext')
+        text = manifest.read_text(encoding='utf-8')
+        for changed in (text.replace('Name="OpenAI.Codex"', 'Name="Other"'),
+                        text.replace('app/ChatGPT.exe', 'app/Missing.exe'),
+                        text.replace('app/resources/helper.exe', 'app/ChatGPT.exe')):
+            with self.subTest(manifest=changed):
+                manifest.write_text(changed, encoding='utf-8')
+                with self.assertRaises(launcher.ControllerError):
+                    launcher.official_app_id(desktop)
+
+    def test_forced_official_bypasses_custom_files_and_remains_read_only_on_check(self):
+        with patch.object(launcher, 'installed_resources', return_value=self.resources), \
+                patch.object(launcher, 'get_selection', side_effect=AssertionError('custom state read')), \
+                patch.object(launcher, 'process_snapshot', return_value=[]), \
+                patch.object(launcher, 'save_status') as save, \
+                patch.object(launcher, 'activate_official') as activate, \
+                patch('builtins.print'):
+            self.assertEqual(launcher._main(['--official', '--check']), 0)
+        activate.assert_not_called()
+        self.assertEqual(save.call_args.args[1]['mode'], 'official')
+
+    def test_execution_alias_follows_selected_application_and_requires_registered_link(self):
+        import xml.etree.ElementTree as ET
+        desktop = self.resources.parent/'ChatGPT.exe'
+        local = Path(self.temp.name)/'local'
+        document = '''<Application xmlns:uap="urn:test">
+          <Extensions><uap:Extension Category="windows.appExecutionAlias" Executable="app/ChatGPT.exe">
+            <uap:AppExecutionAlias><uap:ExecutionAlias Alias="renamed-desktop.exe" /></uap:AppExecutionAlias>
+          </uap:Extension></Extensions></Application>'''
+        with patch.object(launcher, 'registered_entry', return_value=('OpenAI.Codex_fixture!Next', ET.fromstring(document))), \
+                patch.dict(launcher.os.environ, {'LOCALAPPDATA': str(local)}), \
+                patch.object(Path, 'lstat', return_value=SimpleNamespace(st_reparse_tag=0x8000001b)):
+            alias = launcher.execution_alias(desktop)
+        self.assertEqual(alias, local/'Microsoft/WindowsApps/OpenAI.Codex_fixture/renamed-desktop.exe')
+        for changed in (document.replace('windows.appExecutionAlias', 'unknown'),
+                        document.replace('app/ChatGPT.exe', 'app/helper.exe'),
+                        document.replace('renamed-desktop.exe', '../escape.exe'),
+                        document.replace('<uap:ExecutionAlias Alias="renamed-desktop.exe" />',
+                                         '<uap:ExecutionAlias Alias="one.exe" /><uap:ExecutionAlias Alias="two.exe" />')):
+            with self.subTest(document=changed), \
+                    patch.object(launcher, 'registered_entry', return_value=('OpenAI.Codex_fixture!Next', ET.fromstring(changed))):
+                with self.assertRaises(launcher.ControllerError):
+                    launcher.execution_alias(desktop)
+        with patch.object(launcher, 'registered_entry', return_value=('OpenAI.Codex_fixture!Next', ET.fromstring(document))), \
+                patch.object(Path, 'lstat', return_value=SimpleNamespace(st_reparse_tag=0)):
+            with self.assertRaises(launcher.ControllerError):
+                launcher.execution_alias(desktop)
+
+    def test_fallback_uses_registered_activation_and_keeps_official_taskbar(self):
+        selected = dict(mode='official', engine='official.exe', desktop='ChatGPT.exe', reason='failed validation')
+        with patch.object(launcher, 'get_selection', return_value=selected), \
+                patch.object(launcher, 'process_snapshot', return_value=[]), \
+                patch.object(launcher, 'save_status') as save, \
+                patch.object(launcher, 'activate_official', return_value=123) as activate, \
+                patch.object(launcher.subprocess, 'Popen') as spawn, \
+                patch.object(launcher, 'taskbar') as taskbar, \
+                patch.object(launcher.time, 'monotonic', side_effect=[0, 26]):
+            notices = []
+            self.assertEqual(launcher._main([], notifications=notices), 0)
+        activate.assert_called_once_with('ChatGPT.exe')
+        spawn.assert_not_called()
+        taskbar.assert_not_called()
+        launch = next(call.args[1] for call in save.call_args_list if call.args[0] == 'desktop-last-launch.json')
+        self.assertEqual(launch['launcher_child_pid'], 123)
+        self.assertEqual(launch['launch_method'], 'registered-app')
+        self.assertEqual([title for title, _ in notices], ['使用官方引擎', '官方启动需要检查'])
+
+    def test_failed_registered_activation_never_retries_direct_executable(self):
+        selected = dict(mode='official', engine='official.exe', desktop='ChatGPT.exe', reason='incompatible')
+        with patch.object(launcher, 'get_selection', return_value=selected), \
+                patch.object(launcher, 'process_snapshot', return_value=[]), \
+                patch.object(launcher, 'save_status'), \
+                patch.object(launcher, 'activate_official', side_effect=OSError('activation failed')), \
+                patch.object(launcher.subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(OSError, 'activation failed'):
+                launcher._main([], notifications=[])
+        spawn.assert_not_called()
+
+    def test_custom_launch_uses_registered_alias_with_local_environment(self):
+        selected = dict(mode='custom-trial', desktop=str(self.resources.parent/'ChatGPT.exe'), engine='copy.exe')
+        base = {'CODEX_CLI_PATH': 'old', 'ELECTRON_RUN_AS_NODE': '1'}
+        with patch.object(launcher, 'execution_alias', return_value=Path('registered-alias.exe')), \
+                patch.object(launcher.subprocess, 'Popen') as spawn:
+            launcher.launch_custom(selected, env=base)
+        self.assertEqual(spawn.call_args.args[0], ['registered-alias.exe'])
+        self.assertEqual(spawn.call_args.kwargs['env'], {'CODEX_CLI_PATH': 'copy.exe'})
+        self.assertEqual(base['CODEX_CLI_PATH'], 'old')
+
+    def test_normal_custom_launch_does_not_repeat_publication_startup_check(self):
+        selected = dict(mode='custom-trial', desktop='ChatGPT.exe', engine='copy.exe', reason='native passed')
+        with patch.object(launcher, 'get_selection', return_value=selected), \
+                patch.object(launcher, 'process_snapshot', return_value=[]), \
+                patch.object(launcher, 'save_status'), \
+                patch('desktop_startup.check', side_effect=AssertionError('Repeated desktop validation')) as check, \
+                patch.object(launcher, 'launch_custom') as custom, \
+                patch.object(launcher, 'activate_official', return_value=123) as official, \
+                patch.object(launcher, 'taskbar'), \
+                patch.object(launcher.time, 'monotonic', side_effect=[0, 26]):
+            notices = []
+            self.assertEqual(launcher._main([], notifications=notices), 0)
+        custom.assert_called_once_with(selected)
+        official.assert_not_called()
+        check.assert_not_called()
 
 
 if __name__=='__main__':unittest.main()

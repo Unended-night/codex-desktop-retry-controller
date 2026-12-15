@@ -42,7 +42,8 @@ class NoticeLockTests(TemporaryRoot):
              patch.object(launcher, 'process_snapshot', return_value=active), \
              patch.object(launcher, 'save_status'), patch.object(launcher, 'taskbar'), \
              patch.object(launcher, 'message', side_effect=notification), \
-             patch.object(launcher.subprocess, 'Popen') as spawn, \
+             patch.object(launcher, 'activate_official', return_value=99) as activate, \
+             patch.object(launcher, 'launch_custom') as spawn, \
              patch.object(launcher.time, 'monotonic', side_effect=[0, 26]), \
              patch('desktop_storage.best_effort', return_value={}):
             if fail:
@@ -54,7 +55,11 @@ class NoticeLockTests(TemporaryRoot):
             result = launcher.main([])
             if existing:
                 spawn.assert_not_called()
+                activate.assert_not_called()
                 self.assertEqual(result, 2)
+            elif mode == 'official':
+                spawn.assert_not_called()
+                activate.assert_called_once_with(selected['desktop'])
             else:
                 spawn.assert_called_once()
         return observed
@@ -63,7 +68,7 @@ class NoticeLockTests(TemporaryRoot):
         self.assertEqual(self.run_launcher(), ['Codex 已经在运行'])
 
     def test_fallback_notice_does_not_hold_lock(self):
-        self.assertEqual(self.run_launcher('official', existing=False), ['使用官方引擎'])
+        self.assertEqual(self.run_launcher('official', existing=False), ['使用官方引擎', '官方启动需要检查'])
 
     def test_unconfirmed_engine_notice_does_not_hold_lock(self):
         self.assertEqual(self.run_launcher(existing=False), ['试用入口需要检查'])

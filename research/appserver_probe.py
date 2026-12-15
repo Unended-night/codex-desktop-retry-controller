@@ -65,12 +65,20 @@ def run(exe, directory, env, timeout, *, compact=False):
         else:
             timed_out = True
     finally:
+        # A completed turn is not a log flush. Give the server EOF so its
+        # tracing writer can drain before collecting Duration evidence.
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
         if proc.poll() is None:
-            proc.terminate()
-        proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=10)
         for thread in threads:
             thread.join(timeout=5)
-        proc.stdin.close()
         proc.stdout.close()
         proc.stderr.close()
         if hasattr(proc, "_handle"):
