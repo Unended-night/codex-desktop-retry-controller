@@ -141,7 +141,10 @@ def execution_alias(desktop):
 
 
 def launch_custom(selected, *, env=None, arguments=(), **options):
-    return subprocess.Popen([str(execution_alias(selected['desktop'])), *arguments],
+    # The alias supplies MSIX identity, but Owl locates owl-app.ini from argv[0].
+    # Keep the real EXE there so notifications share the official profile/lock.
+    return subprocess.Popen([selected['desktop'], *arguments],
+                            executable=str(execution_alias(selected['desktop'])),
                             cwd=str(Path(selected['desktop']).parent),
                             env=launch_environment(os.environ if env is None else env, selected), **options)
 

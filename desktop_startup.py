@@ -37,7 +37,7 @@ def owned_desktop(api, job, selected, env, profile, output):
     import _winapi
     import msvcrt
     alias = launcher.execution_alias(selected['desktop'])
-    command = subprocess.list2cmdline([str(alias), '--user-data-dir='+str(profile)])
+    command = subprocess.list2cmdline([selected['desktop'], '--user-data-dir='+str(profile)])
     info = subprocess.STARTUPINFO()
     info.dwFlags = subprocess.STARTF_USESTDHANDLES | subprocess.STARTF_USESHOWWINDOW
     info.wShowWindow = 7  # SW_SHOWMINNOACTIVE for the disposable test window.

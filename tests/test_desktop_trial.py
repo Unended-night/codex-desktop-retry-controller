@@ -167,13 +167,14 @@ class LauncherTest(unittest.TestCase):
                 launcher._main([], notifications=[])
         spawn.assert_not_called()
 
-    def test_custom_launch_uses_registered_alias_with_local_environment(self):
+    def test_custom_launch_keeps_official_argv0_with_registered_alias(self):
         selected = dict(mode='custom-trial', desktop=str(self.resources.parent/'ChatGPT.exe'), engine='copy.exe')
         base = {'CODEX_CLI_PATH': 'old', 'ELECTRON_RUN_AS_NODE': '1'}
         with patch.object(launcher, 'execution_alias', return_value=Path('registered-alias.exe')), \
                 patch.object(launcher.subprocess, 'Popen') as spawn:
-            launcher.launch_custom(selected, env=base)
-        self.assertEqual(spawn.call_args.args[0], ['registered-alias.exe'])
+            launcher.launch_custom(selected, env=base, arguments=('codex://threads/example',))
+        self.assertEqual(spawn.call_args.args[0], [selected['desktop'], 'codex://threads/example'])
+        self.assertEqual(spawn.call_args.kwargs['executable'], 'registered-alias.exe')
         self.assertEqual(spawn.call_args.kwargs['env'], {'CODEX_CLI_PATH': 'copy.exe'})
         self.assertEqual(base['CODEX_CLI_PATH'], 'old')
 
