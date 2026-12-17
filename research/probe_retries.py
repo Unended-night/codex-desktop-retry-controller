@@ -25,6 +25,9 @@ def retry_delays(stderr):
     )
     delays = []
     for line in stderr.splitlines():
+        # app-server can style field names and '=' even with stderr piped.
+        # Remove only SGR presentation codes before reading the same evidence.
+        line = re.sub(r'\x1b\[[0-9;]*m', '', line)
         if line.lstrip().startswith('{'):
             try:
                 record = json.loads(line)

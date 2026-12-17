@@ -39,6 +39,21 @@ class ProbeEnvironmentTests(unittest.TestCase):
         )) + '\n{invalid json'
         self.assertEqual(probe_retries.retry_delays(stderr), [1070, 930, 196])
 
+    def test_retry_wait_evidence_supports_ansi_styled_app_server_fields(self):
+        stderr = '\n'.join((
+            '\x1b[33m WARN\x1b[0m retrying response stream '
+            '\x1b[3mrequest\x1b[0m\x1b[2m=\x1b[0mSampling '
+            '\x1b[3mdelay\x1b[0m\x1b[2m=\x1b[0m1.06s',
+            'WARN retrying response stream \x1b[3mdelay\x1b[0m\x1b[2m=\x1b[0m972ms',
+            'WARN retrying sampling request (1/3 in \x1b[1;33m196ms\x1b[0m)',
+            json.dumps({'fields': {'message': 'retrying response stream', 'delay': '930ms'}}),
+            'WARN retrying response stream delay=1.07s',
+            'WARN unrelated request \x1b[3mdelay\x1b[0m=900s',
+            'WARN retrying response stream \x1b[3mretries\x1b[0m=3',
+            'WARN retrying response stream \x1b[3mdelay\x1b[0m=invalid',
+        ))
+        self.assertEqual(probe_retries.retry_delays(stderr), [1060, 972, 196, 930, 1070])
+
     def test_sandbox_comparison_never_inherits_desktop_package_identity(self):
         markers=dict(CODEX_WINDOWS_REGISTERED_CORE='1',CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY='fixture-package')
         calls=[]
