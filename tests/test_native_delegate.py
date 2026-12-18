@@ -23,6 +23,7 @@ class DelegatedPolicyTests(unittest.TestCase):
         cls.fixture = json.loads((ROOT/'tests/fixtures/delegated-retry.json').read_text(encoding='utf-8'))
 
     def setUp(self):
+        self.error_name = self.fixture['error_name']
         self.chunks = copy.deepcopy(self.fixture['chunks'])
         for chunk in self.chunks:
             chunk['raw'] = bytearray.fromhex(chunk.pop('hex'))
@@ -69,8 +70,66 @@ class DelegatedPolicyTests(unittest.TestCase):
     def error(self, delta=0):
         data, off, _, _ = self.environment(delta)
         body = self.body('debug', delta)
-        index = next(n for n, i in enumerate(body) if i.address == self.fixture['error_name']+delta)
+        index = next(n for n, i in enumerate(body) if i.address == self.error_name+delta)
         return direct_invalid_request_layout(body, index, data, off, self.cs, self.helper(delta))
+
+    def inline_debug_arguments(self):
+        # Move only this enum arm, retaining the other arms and their targets.
+        # Rebase its RIP-relative references and inline the shared arguments.
+        body = self.body('debug')
+        n = next(n for n, i in enumerate(body) if i.address == self.error_name)
+        k = next(k for k, i in enumerate(body) if i.address == body[n+1].operands[0].imm)
+        chunk = self.chunk('debug')
+        start = chunk['address']+len(chunk['raw'])
+        shift = start-body[n-4].address
+        for item in body[n-4:n+1]:
+            raw = bytearray(item.bytes)
+            if item.mnemonic == 'lea':
+                struct.pack_into('<i', raw, item.disp_offset, item.disp-shift)
+            chunk['raw'].extend(raw)
+        chunk['raw'].extend(body[k].bytes+body[k+1].bytes)
+        target = body[k+2].operands[0].imm
+        end = chunk['address']+len(chunk['raw'])+5
+        chunk['raw'].extend(b'\xe9'+struct.pack('<i', target-end))
+        table = next(c for c in self.chunks if c['name'].startswith('debug-table-'))
+        struct.pack_into('<i', table['raw'], 18*4, start-table['address'])
+        self.error_name += shift
+
+    def test_direct_debug_inlined_arguments_relocate(self):
+        self.inline_debug_arguments()
+        for delta in (0, 0x12340000):
+            self.assertEqual(self.error(delta), dict(tag=18, tag_offset=16, tag_size=1, pointer=32, length=40))
+
+    def test_inlined_debug_keeps_payload_and_name_proof(self):
+        for kind in ('slot', 'length', 'partial-pointer', 'conditional-tail'):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.inline_debug_arguments()
+                body = self.body('debug')
+                n = next(n for n, i in enumerate(body) if i.address == self.error_name)
+                pointer, length, tail = body[n+1:n+4]
+                if kind == 'slot':
+                    self.displacement('debug', pointer, pointer.disp+8)
+                elif kind == 'length':
+                    self.immediate('debug', length, 13)
+                else:
+                    item = pointer if kind == 'partial-pointer' else tail
+                    at = item.address-self.chunk('debug')['address']
+                    raw = self.chunk('debug')['raw']
+                    if kind == 'partial-pointer':
+                        raw[at] = 0x44  # LEA R9D loses the full pointer.
+                    else:
+                        raw[at:at+5] = b'\x75\x00\x90\x90\x90'
+                with self.assertRaisesRegex(ValueError, 'payload'):
+                    self.error()
+
+    def test_shared_debug_arguments_require_an_unconditional_jump(self):
+        body = self.body('debug')
+        n = next(n for n, i in enumerate(body) if i.address == self.error_name)
+        at = body[n+1].address-self.chunk('debug')['address']
+        self.chunk('debug')['raw'][at] = 0x75  # JNE cannot prove the fallthrough.
+        with self.assertRaisesRegex(ValueError, 'payload'):
+            self.error()
 
     def sampling(self, number, delta=0):
         data, off, _, _ = self.environment(delta)

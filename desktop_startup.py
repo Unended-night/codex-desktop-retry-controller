@@ -36,6 +36,8 @@ def owned_desktop(api, job, selected, env, profile, output):
     """Aliases can break inherited jobs. Assign the suspended process explicitly."""
     import _winapi
     import msvcrt
+    # Empty test homes reach sign-in; keep its browser account probe disabled.
+    env = dict(env, CODEX_DEV_BROWSER_SESSION_LOOKUP='0')
     alias = launcher.execution_alias(selected['desktop'])
     command = subprocess.list2cmdline([selected['desktop'], '--user-data-dir='+str(profile)])
     info = subprocess.STARTUPINFO()

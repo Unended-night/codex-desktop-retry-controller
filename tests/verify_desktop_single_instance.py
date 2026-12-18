@@ -89,7 +89,8 @@ def run_case(work, selected, legacy):
             path.mkdir(parents=True)
         (home/'config.toml').write_text('[features]\nplugins=false\n', encoding='utf-8')
         env = dict(os.environ, CODEX_HOME=str(home), APPDATA=str(roaming),
-                   CODEX_ELECTRON_USER_DATA_PATH=str(electron), CODEX_ELECTRON_START_IN_BACKGROUND='1')
+                   CODEX_ELECTRON_USER_DATA_PATH=str(electron), CODEX_ELECTRON_START_IN_BACKGROUND='1',
+                   CODEX_DEV_BROWSER_SESSION_LOOKUP='0')
         for key in ('CODEX_SQLITE_HOME', 'CODEX_ACCESS_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY',
                     'CODEX_APP_RUNTIME_CLI_PATH', 'CODEX_WINDOWS_REGISTERED_CORE',
                     'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY'):

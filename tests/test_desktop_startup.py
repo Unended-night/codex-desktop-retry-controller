@@ -16,19 +16,21 @@ class DesktopStartupTests(unittest.TestCase):
         profile = Path('isolated profile')
         api = Mock()
         api.kernel.ResumeThread.return_value = 1
+        environment = {'CODEX_DEV_BROWSER_SESSION_LOOKUP': '1'}
         with tempfile.TemporaryFile() as output, \
                 patch.object(startup.launcher, 'execution_alias', return_value=Path('registered-alias.exe')), \
                 patch.object(startup.os, 'set_handle_inheritable'), \
                 patch('_winapi.CreateProcess', return_value=(101, 102, 103, 104)) as create, \
                 patch('_winapi.CloseHandle'):
-            with startup.owned_desktop(api, 100, selected, {}, profile, output) as pid:
+            with startup.owned_desktop(api, 100, selected, environment, profile, output) as pid:
                 self.assertEqual(pid, 103)
         args = create.call_args.args
         self.assertEqual(args[0], 'registered-alias.exe')
         self.assertEqual(args[1], startup.subprocess.list2cmdline(
             [selected['desktop'], '--user-data-dir='+str(profile)]))
         self.assertEqual(args[5], 4 | startup.subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(args[6], {'CODEX_CLI_PATH': 'copy.exe'})
+        self.assertEqual(args[6], {'CODEX_CLI_PATH': 'copy.exe', 'CODEX_DEV_BROWSER_SESSION_LOOKUP': '0'})
+        self.assertEqual(environment, {'CODEX_DEV_BROWSER_SESSION_LOOKUP': '1'})
         api.kernel.AssignProcessToJobObject.assert_called_once_with(100, 101)
         api.kernel.TerminateProcess.assert_called_once_with(101, 0)
 

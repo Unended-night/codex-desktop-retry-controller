@@ -269,7 +269,7 @@ def direct_invalid_request_layout(ins, n, data, off, cs, classification):
     if dispatch['tag_offset'] != classification['tag_offset'] or len(dispatch['targets']) != len(classification['targets']):
         raise ValueError('direct Debug enum disagrees with native classifier')
     add, store, vtable, save = ins[n-4:n]
-    name, jump = ins[n:n+2]
+    name = ins[n]
     if not (add.mnemonic=='add' and reg(add.operands[0],x.X86_REG_RCX)
             and add.operands[1].type==2 and 0 < add.operands[1].imm <= 256
             and store.mnemonic=='mov' and mem(store.operands[0],x.X86_REG_RSP)
@@ -279,14 +279,19 @@ def direct_invalid_request_layout(ins, n, data, off, cs, classification):
             and save.mnemonic=='mov' and mem(save.operands[0],x.X86_REG_RSP,32)
             and reg(save.operands[1],x.X86_REG_RAX)
             and name.mnemonic=='lea' and reg(name.operands[0],x.X86_REG_RAX)
-            and mem(name.operands[1],x.X86_REG_RIP)
-            and jump.mnemonic=='jmp' and jump.operands[0].type==2):
+            and mem(name.operands[1],x.X86_REG_RIP)):
         raise ValueError('direct InvalidRequest payload/name flow changed')
     tag = only([tag for tag,target in enumerate(dispatch['targets']) if target==add.address], 'direct InvalidRequest tag')
     if tag not in classification['terminal_tags']:
         raise ValueError('direct InvalidRequest is not a native terminal arm')
     indices={i.address:k for k,i in enumerate(ins)}
-    pointer,length,tail=ins[indices[jump.operands[0].imm]:indices[jump.operands[0].imm]+3]
+    # The compiler may share this argument block or inline it after the name.
+    # Both paths must prove the same saved payload and exact name length.
+    k=n+1
+    jump=ins[k]
+    if jump.mnemonic=='jmp' and jump.operands[0].type==2:
+        k=indices[jump.operands[0].imm]
+    pointer,length,tail=ins[k:k+3]
     if not (pointer.mnemonic=='lea' and reg(pointer.operands[0],x.X86_REG_R9)
             and mem(pointer.operands[1],x.X86_REG_RSP,store.operands[0].mem.disp)
             and length.mnemonic=='mov' and reg(length.operands[0],x.X86_REG_R8D)
