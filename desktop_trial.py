@@ -77,9 +77,10 @@ def selection(resources, runtime, manifest, config_path, expected_recipe):
         from controller.core import validate_profile, profile_label
         p = validate_profile(manifest['profile'])
         if manifest.get('format', 1) in (2, 3):
-            from desktop_validation import rules_id, receipt_valid
-            if manifest.get('desktop_rules_sha256') != rules_id() or not receipt_valid(validation, manifest):
-                return reject('桌面验证规则或参数验收记录不匹配，请在控制器重新验证。')
+            from desktop_validation import receipt_valid
+            # Recheck the evidence, not the source hash of launcher and cleanup code.
+            if not receipt_valid(validation, manifest):
+                return reject('副本验收记录不符合当前要求，请在控制器重新验证。')
         elif manifest.get('format', 1) != 1:
             return reject('副本记录格式不受支持。')
         desktop_status=('首次桌面引擎选择已确认' if manifest.get('desktop_launch_confirmed_at')
@@ -110,9 +111,11 @@ def registered_entry(desktop):
     match = re.fullmatch(r'(OpenAI\.Codex)_\d+\.\d+\.\d+\.\d+_x64__([a-z0-9]+)', package.name)
     if match is None or identity is None or identity.get('Name') != match[1]:
         raise ControllerError('无法确认官方 Codex 的注册包身份。')
+    # Secondary apps can share the desktop EXE but supply their own arguments.
+    parameters = '{http://schemas.microsoft.com/appx/manifest/uap/windows10/10}Parameters'
     entries = [app for app in manifest.findall('m:Applications/m:Application', namespace)
                if (package/app.get('Executable', '').replace('\\', '/')).resolve() == Path(desktop).resolve()
-               and app.get('Id')]
+               and app.get('Id') and not app.get(parameters, '').strip()]
     if len(entries) != 1:
         raise ControllerError('无法唯一确认官方 Codex 的注册启动入口。')
     return f'{match[1]}_{match[2]}!{entries[0].get("Id")}', entries[0]

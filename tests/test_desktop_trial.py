@@ -6,6 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from desktop_trial import digest, launch_environment, running_desktops, selection
@@ -193,6 +194,56 @@ class LauncherTest(unittest.TestCase):
         custom.assert_called_once_with(selected)
         official.assert_not_called()
         check.assert_not_called()
+
+
+class RegisteredEntryTest(unittest.TestCase):
+    desktop = (launcher.ROOT/'tests/fixtures'/
+               'OpenAI.Codex_99.2.3.4_x64__2p2nqsd0c76g0/app/ChatGPT.exe')
+    main = '<Application Id="DesktopNext" Executable="app/ChatGPT.exe" />'
+    secondary = ('<Application Id="ToolNext" Executable="app/ChatGPT.exe" '
+                 'mode:Parameters="--open-tool" />')
+
+    def resolve(self, applications):
+        document = ('<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" '
+                    'xmlns:mode="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">'
+                    '<Identity Name="OpenAI.Codex" /><Applications>'+applications+
+                    '</Applications></Package>')
+        with patch.object(launcher.ET, 'parse', return_value=ET.ElementTree(ET.fromstring(document))):
+            return launcher.registered_entry(self.desktop)
+
+    def test_shared_executable_selects_default_regardless_of_order_or_app_id(self):
+        for applications in (self.main+self.secondary, self.secondary+self.main):
+            with self.subTest(applications=applications):
+                app_id, entry = self.resolve(applications)
+                self.assertEqual(app_id, 'OpenAI.Codex_2p2nqsd0c76g0!DesktopNext')
+                self.assertEqual(entry.get('Id'), 'DesktopNext')
+
+    def test_empty_startup_parameters_still_select_default(self):
+        for value in ('', '   '):
+            with self.subTest(value=value):
+                main = self.main.replace(' />', ' mode:Parameters="'+value+'" />')
+                self.assertTrue(self.resolve(self.secondary+main)[0].endswith('!DesktopNext'))
+
+    def test_two_default_entries_remain_ambiguous(self):
+        for extra in ('', self.secondary):
+            with self.subTest(extra=extra), self.assertRaises(launcher.ControllerError):
+                self.resolve(self.main+self.main.replace('DesktopNext', 'AnotherDesktop')+extra)
+
+    def test_parameterized_only_entries_are_rejected(self):
+        for applications in (self.secondary, self.secondary+self.secondary.replace('ToolNext', 'OtherTool')):
+            with self.subTest(applications=applications), self.assertRaises(launcher.ControllerError):
+                self.resolve(applications)
+
+    def test_alias_belongs_to_selected_default_entry(self):
+        alias = ('<Extensions><mode:Extension Category="windows.appExecutionAlias">'
+                 '<mode:AppExecutionAlias><mode:ExecutionAlias Alias="desktop-next.exe" />'
+                 '</mode:AppExecutionAlias></mode:Extension></Extensions>')
+        main = self.main.replace(' />', '>'+alias+'</Application>')
+        secondary = self.secondary.replace(' />', '>'+alias.replace('desktop-next.exe', 'tool-next.exe')+'</Application>')
+        selected = self.resolve(secondary+main)
+        with patch.object(launcher, 'registered_entry', return_value=selected), \
+                patch.object(Path, 'lstat', return_value=SimpleNamespace(st_reparse_tag=0x8000001b)):
+            self.assertEqual(launcher.execution_alias(self.desktop).name, 'desktop-next.exe')
 
 
 if __name__=='__main__':unittest.main()

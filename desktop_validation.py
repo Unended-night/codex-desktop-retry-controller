@@ -92,8 +92,9 @@ def sandbox_valid(matrices):
                     return False
             elif obs.get('offline_marker') != '1' or not obs.get('proxy_http_error') or 'proxy_http' in obs:
                 return False
-    return ([c['observations'] for c in matrices[0]['cases']]
-            == [c['observations'] for c in matrices[1]['cases']])
+    # Compare remaining network behavior, not errno values or diagnostic metadata.
+    return ([c['observations'].get('direct_loopback') for c in matrices[0]['cases']]
+            == [c['observations'].get('direct_loopback') for c in matrices[1]['cases']])
 
 
 SCOPE_PROBES = ('azure','encrypted','compact','automatic','post-turn','wrapped-masked')

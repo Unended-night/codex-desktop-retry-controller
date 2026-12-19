@@ -301,10 +301,29 @@ class RuntimeTests(unittest.TestCase):
         env = {'CODEX_HOME': str(other_home), 'CODEX_TEST_SETTING': 'unchanged'}
         self.assertEqual(launcher.launch_environment(env, selected), dict(env, CODEX_CLI_PATH=original))
 
-    def test_rule_and_policy_receipt_tampering_still_falls_back(self):
-        result = self.publish()
-        with patch.object(validation, 'rules_id', return_value='changed-rule'):
+    def test_desktop_source_change_reuses_valid_runtime_without_publication(self):
+        published = self.publish()
+        pointer_before = self.pointer.read_bytes()
+        self.validator.reset_mock()
+        with patch.object(validation, 'rules_id', return_value='changed-desktop-source'):
+            self.assertEqual(self.selected()['engine'], str(Path(published['runtime'])/'codex.exe'))
+            self.assertTrue(self.auto()['reused'])
+            with patch.object(launcher, 'installed_resources', return_value=self.resources), \
+                    patch.object(runtime, 'publish', side_effect=AssertionError('Unnecessary rebuild')):
+                result = runtime.prepare(self.root, profile(2, '.25'), self.config)
+            self.assertTrue(result['reused'])
+        self.validator.assert_not_called()
+        self.assertEqual(self.pointer.read_bytes(), pointer_before)
+
+    def test_current_validator_can_reject_old_evidence_after_source_change(self):
+        self.publish()
+        with patch.object(validation, 'rules_id', return_value='changed-desktop-source'), \
+                patch.object(validation, 'receipt_valid', return_value=False) as check:
             self.assertEqual(self.selected()['mode'], 'official')
+        check.assert_called_once()
+
+    def test_policy_receipt_tampering_still_falls_back(self):
+        result = self.publish()
         target = Path(result['runtime'])
         report = json.loads((target / 'validation.json').read_text(encoding='utf-8'))
         report['config_policy'] = 'unknown'
@@ -462,6 +481,32 @@ class ValidationTests(unittest.TestCase):
             data = matrices()
             for engine in data: engine['cases'][0]['observations'][key] = value
             self.assertFalse(validation.sandbox_valid(data))
+
+    def test_sandbox_diagnostic_differences_do_not_reject_equal_behavior(self):
+        data = matrices()
+        observations = data[1]['cases'][0]['observations']
+        observations['outside'].update(errno=13, winerror=5)
+        observations['http_proxy'] = 'http://127.0.0.1:9'
+        observations['proxy_http_error'] = 'ConnectionRefusedError'
+        self.assertTrue(validation.sandbox_valid(data))
+
+    def test_sandbox_behavior_differences_still_reject(self):
+        for behavior in ('inside', 'outside', 'token', 'proxy', 'direct-loopback'):
+            data = matrices()
+            case = data[1]['cases'][0]
+            observations = case['observations']
+            if behavior == 'inside':
+                observations['inside']['write'] = case['inside_exists'] = False
+            elif behavior == 'outside':
+                observations['outside']['write'] = case['outside_exists'] = True
+            elif behavior == 'token':
+                observations['restricted_token'] = False
+            elif behavior == 'proxy':
+                observations['proxy_http'] = 'loopback-ok'
+            else:
+                observations['direct_loopback'] = False
+            with self.subTest(behavior=behavior):
+                self.assertFalse(validation.sandbox_valid(data))
 
 
 if __name__ == '__main__': unittest.main()
